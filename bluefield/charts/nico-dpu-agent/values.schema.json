@@ -215,6 +215,17 @@
                 "memory": { "type": "string", "minLength": 1 }
               }
             }
+    },
+    "dnsPolicy": {
+      "type": "string",
+      "description": "Optional pod DNS policy. Empty preserves the chart default. Use Default with hostNetwork when the DPU node resolver must resolve external NICo names.",
+      "enum": [
+        "",
+        "ClusterFirst",
+        "ClusterFirstWithHostNet",
+        "Default",
+        "None"
+      ]
           }
         }
       }

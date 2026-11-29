@@ -17,6 +17,11 @@
 {{- if and (empty $lldpLibraryPath) $lldpHostLibraryPath -}}
 {{- $lldpLibraryPath = "/host/lib64" -}}
 {{- end -}}
+{{- $defaultDnsPolicy := "ClusterFirst" -}}
+{{- if .Values.hostNetwork -}}
+{{- $defaultDnsPolicy = "ClusterFirstWithHostNet" -}}
+{{- end -}}
+{{- $dnsPolicy := .Values.serviceDaemonSet.dnsPolicy | default $defaultDnsPolicy -}}
 {{- /* The agent's config.toml is needed by any section that sets a key in it. */ -}}
 {{- $prometheusDisabled := eq (toString .Values.prometheusEnabled) "false" -}}
 {{- $fmdsNetworkingConfigured := ne .Values.fmds.networkingAddresses nil -}}
@@ -90,10 +95,8 @@ spec:
     spec:
       {{- if .Values.hostNetwork }}
       hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
-      {{- else }}
-      dnsPolicy: ClusterFirst
       {{- end }}
+      dnsPolicy: {{ $dnsPolicy }}
       {{- with .Values.serviceDaemonSet.hostAliases }}
       hostAliases:
         {{- toYaml . | nindent 8 }}

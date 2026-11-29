@@ -6,6 +6,9 @@ serviceDaemonSet:
   updateStrategy: {}
   resources: {}
   hostAliases: []
+  # Empty preserves the chart default. Set to Default when hostNetwork uses a
+  # management-network resolver rather than the hosted cluster DNS resolver.
+  dnsPolicy: ""
 exposedPorts:
   labels: {}
   ports: {}
