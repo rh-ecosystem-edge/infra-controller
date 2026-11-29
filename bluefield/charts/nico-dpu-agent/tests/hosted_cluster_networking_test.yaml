@@ -79,6 +79,29 @@ tests:
             name: host-library
           any: true
 
+  - it: allows the DPU node resolver with host networking
+    template: daemonset.yaml
+    set:
+      image:
+        repository: test
+        tag: test
+      hostNetwork: true
+      serviceDaemonSet:
+        dnsPolicy: Default
+      dhcp_server:
+        service_name: dhcp
+      fmds:
+        service_name: fmds
+      lldpSidecar:
+        enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: Default
+
   - it: writes an explicit NICo API address for the agent
     template: configmap.yaml
     set:
