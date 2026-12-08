@@ -106,7 +106,7 @@ pub(crate) fn flavor_template_from_flavor(
 fn get_default_ovs_defaults_base() -> String {
     concat!(
         "_ovs-vsctl() {\n",
-            "ovs-vsctl --timeout 15 \"$@\"\n",
+            "ovs-vsctl --no-wait --timeout 15 \"$@\"\n",
         "}\n",
 
         "# Remove default OVS configuration on the DPU and ensure no leftovers on the OVS kernel side\n",
@@ -122,11 +122,10 @@ fn get_default_ovs_defaults_base() -> String {
         "_ovs-vsctl set Open_vSwitch . other_config:max-revalidator=5000\n",
         "_ovs-vsctl remove Open_vSwitch . other_config default-datapath-type || true\n",
 
-        "if systemctl list-unit-files openvswitch-switch.service &>/dev/null; then\n",
-            "systemctl restart openvswitch-switch\n",
-        "elif systemctl list-unit-files openvswitch.service &>/dev/null; then\n",
-            "systemctl restart openvswitch\n",
-        "fi\n",
+        // dpf-ovs.service Requires=openvswitch.service, so restarting it here would have
+        // systemd propagate that deactivation back and SIGTERM this still-running script.
+        // This runs once per boot before any dpdk port exists, so no restart is needed for
+        // these other_config keys to take effect.
         "_ovs-vsctl --may-exist add-br br-sfc\n",
         "_ovs-vsctl set bridge br-sfc datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-sfc fail_mode=secure\n",
@@ -134,6 +133,12 @@ fn get_default_ovs_defaults_base() -> String {
         "_ovs-vsctl set Interface p0 type=dpdk\n",
         "_ovs-vsctl set Interface p0 mtu_request=9216\n",
         "_ovs-vsctl set Port p0 external_ids:dpf-type=physical\n",
+        "_ovs-vsctl set Interface p0 external_ids:hbn_uplink=p0_if\n",
+        "_ovs-vsctl --may-exist add-port br-sfc p1\n",
+        "_ovs-vsctl set Interface p1 type=dpdk\n",
+        "_ovs-vsctl set Interface p1 mtu_request=9216\n",
+        "_ovs-vsctl set Port p1 external_ids:dpf-type=physical\n",
+        "_ovs-vsctl set Interface p1 external_ids:hbn_uplink=p1_if\n",
         "_ovs-vsctl --if-exists del-br br-hbn\n",
         "_ovs-vsctl --may-exist add-br br-hbn\n",
         "_ovs-vsctl set bridge br-hbn datapath_type=netdev\n",
@@ -1517,8 +1522,6 @@ fn get_bf3_nvconfig(
         "SRIOV_EN=1".to_string(),
         "LAG_RESOURCE_ALLOCATION=1".to_string(),
         format!("NUM_OF_VFS={num_of_vfs}"),
-        "HIDE_PORT2_PF=True".to_string(),
-        "NUM_OF_PF=1".to_string(),
         "LINK_TYPE_P1=ETH".to_string(),
         "LINK_TYPE_P2=ETH".to_string(),
     ];
@@ -5143,7 +5146,7 @@ done
             }
 
             "parameter count" {
-                nv.parameters.as_ref().map(|p| p.len()) == Some(16) => true,
+                nv.parameters.as_ref().map(|p| p.len()) == Some(14) => true,
             }
 
             "carries the SRIOV enable flag" {
