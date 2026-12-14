@@ -3495,6 +3495,7 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
 
         tracing::info!(device_name = %cr_name, "Registering DPU device");
 
+        let serial_number = info.serial_number.clone();
         let device = DPUDevice {
             metadata: ObjectMeta {
                 name: Some(cr_name.clone()),
@@ -3550,6 +3551,35 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
                 }
                 tracing::debug!(device_name = %cr_name, "DPU device already exists (concurrent create)");
                 Ok(())
+            }
+            // The admission webhook rejects a duplicate `spec.serialNumber` across
+            // *any* DPUDevice name, not just `cr_name`. That only happens when some
+            // other DPUDevice already claims this serial under a different name
+            // (e.g. created outside NICo's own registration path), which the
+            // `is_already_exists`/`is_conflict` arm above cannot catch since the
+            // name it checks for is free. Surface which CR is colliding instead of
+            // the opaque webhook error, so this is diagnosable without a live DB/CR
+            // dump.
+            Err(DpfError::KubeError(kube::Error::Api(ref err)))
+                if err.is_invalid()
+                    && err.details.as_ref().is_some_and(|details| {
+                        details
+                            .causes
+                            .iter()
+                            .any(|cause| cause.field == "spec.serialNumber")
+                    }) =>
+            {
+                let colliding_name = DpuDeviceRepository::list(&*self.repo, &self.namespace)
+                    .await?
+                    .into_iter()
+                    .find(|d| d.spec.serial_number == serial_number)
+                    .and_then(|d| d.metadata.name);
+                Err(DpfError::InvalidState(format!(
+                    "DPUDevice {cr_name} could not be created: serial number \
+                     {serial_number} is already claimed by DPUDevice {}. Remove or \
+                     reconcile that resource before retrying.",
+                    colliding_name.as_deref().unwrap_or("<not found via list>"),
+                )))
             }
             Err(e) => Err(e),
         }
@@ -9305,6 +9335,144 @@ mod tests {
         // alone. `.unwrap()` only said no error came back -- assert no second device was
         // created alongside it, which is the whole of what "left alone" means here.
         assert_eq!(mock.devices.read().unwrap().len(), 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct DuplicateSerialDeviceMock {
+        dpu_devices: Arc<RwLock<Vec<DPUDevice>>>,
+    }
+
+    #[async_trait]
+    impl crate::repository::DpuDeviceRepository for DuplicateSerialDeviceMock {
+        async fn get(&self, name: &str, _ns: &str) -> Result<Option<DPUDevice>, DpfError> {
+            Ok(self
+                .dpu_devices
+                .read()
+                .unwrap()
+                .iter()
+                .find(|device| device.metadata.name.as_deref() == Some(name))
+                .cloned())
+        }
+
+        async fn list(&self, _ns: &str) -> Result<Vec<DPUDevice>, DpfError> {
+            Ok(self.dpu_devices.read().unwrap().clone())
+        }
+
+        async fn create(&self, _device: &DPUDevice) -> Result<DPUDevice, DpfError> {
+            // Simulates the real admission webhook rejecting a duplicate
+            // `spec.serialNumber` claimed by some other, differently-named
+            // DPUDevice -- not the same-name 409 the `is_already_exists`/
+            // `is_conflict` branch already handles.
+            Err(invalid_field_error(
+                "FieldValueDuplicate",
+                "spec.serialNumber",
+                "Duplicate value: \"SN123456\"",
+            ))
+        }
+
+        async fn patch(
+            &self,
+            _name: &str,
+            _ns: &str,
+            _patch: serde_json::Value,
+        ) -> Result<(), DpfError> {
+            Ok(())
+        }
+
+        async fn delete(&self, _name: &str, _ns: &str) -> Result<(), DpfError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl crate::repository::K8sConfigRepository for DuplicateSerialDeviceMock {
+        async fn create_configmap(
+            &self,
+            _name: &str,
+            _ns: &str,
+            _data: BTreeMap<String, String>,
+        ) -> Result<bool, DpfError> {
+            Ok(true)
+        }
+
+        async fn get_configmap(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<BTreeMap<String, String>>, DpfError> {
+            Ok(None)
+        }
+        async fn apply_configmap(
+            &self,
+            _: &str,
+            _: &str,
+            _: BTreeMap<String, String>,
+        ) -> Result<(), DpfError> {
+            Ok(())
+        }
+        async fn get_secret(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
+            Ok(None)
+        }
+        async fn apply_secret(
+            &self,
+            _name: &str,
+            _ns: &str,
+            _data: BTreeMap<String, Vec<u8>>,
+        ) -> Result<(), DpfError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_register_dpu_device_reports_colliding_cr_on_duplicate_serial() {
+        let mock = DuplicateSerialDeviceMock::default();
+        let colliding = DPUDevice {
+            metadata: ObjectMeta {
+                name: Some("mt2501602kvr".to_string()),
+                namespace: Some(TEST_NAMESPACE.to_string()),
+                ..Default::default()
+            },
+            spec: DpuDeviceSpec {
+                bmc_ip: Some("10.0.0.10".to_string()),
+                bmc_port: Some(443),
+                number_of_p_fs: Some(1),
+                opn: None,
+                pf0_name: None,
+                psid: None,
+                serial_number: "SN123456".to_string(),
+                bmc_credential_secret_name: None,
+                cluster: None,
+                nic_device_count: None,
+                values: None,
+                bmc_factory_reset_policy: None,
+            },
+            status: None,
+        };
+        mock.dpu_devices.write().unwrap().push(colliding);
+
+        let sdk = DpfSdkBuilder::new(mock, TEST_NAMESPACE, String::new())
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        // test_dpu_device_info() names a device ("dpu-001" / "SN123456") that does not
+        // collide by CR name with the pre-seeded "mt2501602kvr" -- only by serial number,
+        // which is exactly the gap the is_already_exists/is_conflict branch cannot catch.
+        let err = sdk
+            .register_dpu_device(test_dpu_device_info(), None)
+            .await
+            .unwrap_err();
+        let DpfError::InvalidState(message) = err else {
+            panic!("expected InvalidState naming the colliding CR, got: {err:?}");
+        };
+        assert!(
+            message.contains("mt2501602kvr"),
+            "error should name the colliding DPUDevice: {message}"
+        );
     }
 
     #[tokio::test]
