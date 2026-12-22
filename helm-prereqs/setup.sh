@@ -78,9 +78,22 @@
 #   NICO_DPF_NICO_NGC_API_KEY
 #                          NGC API key with access to NICo DPUService images
 #                          (nico-pull-secret). Default: $NICO_DPF_NGC_API_KEY
-#   NICO_DPF_K8S_API_VIP   Host-cluster API server IP reachable from DPUs.
-#                          Default: derived from the kubernetes Endpoints.
+#   NICO_DPF_K8S_API_VIP   Host-cluster API server address reachable from
+#                          DPUs. Must be the DNS name (api.<cluster>.<domain>):
+#                          it is baked into the dpu-agent bootstrap kubeconfig
+#                          and OpenShift kube-apiserver serving certs have no
+#                          IP SAN for the VIP, so a bare IP breaks zero-trust
+#                          TLS bootstrap. Default: derived from the cluster's
+#                          apiServerURL (falls back to the kubernetes Endpoints
+#                          IP on non-OpenShift clusters).
 #   NICO_DPF_K8S_API_PORT  Host-cluster API server port. Default: derived.
+#   NICO_DPF_BFB_REGISTRY_LB
+#                          Address the DPU BMC fetches the BFB from
+#                          (provisioningController.registry.loadBalancerAddress).
+#                          Setting it explicitly stops the provisioning
+#                          controller from deriving the registry URL from
+#                          kubernetesAPIServerVIP, which v30 rejects unless it
+#                          is a bare IP. Default: https://<first node IP>.
 #   NICO_DPF_DPU_INTERFACE Controller interface for the Kamaji keepalived VIP.
 #                          REQUIRED when DPF install is enabled.
 #   NICO_DPF_DPU_CLUSTER_VIP
@@ -1576,22 +1589,52 @@ if "${INSTALL_DPF_PLATFORM}"; then
     #      be created here (its SDK creates BFB/DPUFlavor/DPUDeployment itself
     #      at startup, but never DPFOperatorConfig or DPUCluster).
     if [[ -z "${NICO_DPF_K8S_API_VIP:-}" ]]; then
-        NICO_DPF_K8S_API_VIP="$(kubectl get endpoints kubernetes -n default \
-            -o jsonpath='{.subsets[0].addresses[0].ip}')"
-        echo "NICO_DPF_K8S_API_VIP not set — derived ${NICO_DPF_K8S_API_VIP} from the kubernetes Endpoints."
-        echo "  NOTE: this must be reachable FROM THE DPUs; override if the derived address is not."
+        # Prefer the API DNS name: OpenShift kube-apiserver serving certs have
+        # no IP SAN for the VIP, so a bare IP breaks the zero-trust dpu-agent
+        # TLS bootstrap (x509: certificate is valid for ..., not <ip>).
+        NICO_DPF_K8S_API_VIP="$(kubectl get infrastructures.config.openshift.io cluster \
+            -o jsonpath='{.status.apiServerURL}' 2>/dev/null \
+            | sed -E 's#^[a-zA-Z]+://([^:/]+).*#\1#')"
+        if [[ -z "${NICO_DPF_K8S_API_VIP}" ]]; then
+            NICO_DPF_K8S_API_VIP="$(kubectl get endpoints kubernetes -n default \
+                -o jsonpath='{.subsets[0].addresses[0].ip}')"
+        fi
+        echo "NICO_DPF_K8S_API_VIP not set — derived ${NICO_DPF_K8S_API_VIP}."
+        echo "  NOTE: this must be the API DNS name and reachable FROM THE DPUs;"
+        echo "  override if the derived address is not."
     fi
     if [[ -z "${NICO_DPF_K8S_API_PORT:-}" ]]; then
         NICO_DPF_K8S_API_PORT="$(kubectl get endpoints kubernetes -n default \
             -o jsonpath='{.subsets[0].ports[0].port}')"
     fi
-    export NICO_DPF_K8S_API_VIP NICO_DPF_K8S_API_PORT
+    # Explicit BFB-registry address: the provisioning controller otherwise
+    # derives it from kubernetesAPIServerVIP and rejects a DNS name there
+    # (v30: "must be a non-empty IP" → CrashLoopBackOff).
+    if [[ -z "${NICO_DPF_BFB_REGISTRY_LB:-}" ]]; then
+        NICO_DPF_BFB_REGISTRY_LB="https://$(kubectl get nodes \
+            -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' \
+            | awk '{print $1}')"
+        echo "NICO_DPF_BFB_REGISTRY_LB not set — derived ${NICO_DPF_BFB_REGISTRY_LB}."
+        echo "  NOTE: on OpenShift this address must carry the bfb-registry HTTPS"
+        echo "  NodePort (port 443 of a node is the ingress router, not the"
+        echo "  registry); set NICO_DPF_BFB_REGISTRY_LB explicitly with the port"
+        echo "  once the bfb-registry Service exists, or pin it up front."
+    fi
+    export NICO_DPF_K8S_API_VIP NICO_DPF_K8S_API_PORT NICO_DPF_BFB_REGISTRY_LB
     export NICO_DPF_DPU_INTERFACE NICO_DPF_DPU_CLUSTER_VIP
     export NICO_DPF_CP_LABEL_VALUE="${NICO_DPF_CP_LABEL_VALUE:-}"
-    envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT}' \
+    envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_BFB_REGISTRY_LB}' \
         < operators/dpf/dpfoperatorconfig.yaml.tmpl | kubectl apply -f -
     envsubst '${NICO_DPF_DPU_INTERFACE} ${NICO_DPF_DPU_CLUSTER_VIP} ${NICO_DPF_CP_LABEL_VALUE}' \
         < operators/dpf/dpucluster.yaml.tmpl | kubectl apply -f -
+    # mybrhbn: HBN's shared-network NAD. The doca-hbn chart requires it, but
+    #          nothing else creates it in the NICo+OpenShift flow (NICo's SDK
+    #          treats HBN's network as external; DPF's multus component, the
+    #          usual supplier, is disabled on OpenShift). Without it doca-hbn
+    #          pods fail sandbox creation. See operators/dpf/dpu-service-nads.yaml.
+    export NICO_DPF_SERVICE_MTU="${NICO_DPF_SERVICE_MTU:-9000}"
+    envsubst '${NICO_DPF_SERVICE_MTU}' \
+        < operators/dpf/dpu-service-nads.yaml | kubectl apply -f -
     if [[ -n "${NICO_DPF_METALLB_POOL:-}" ]]; then
         export NICO_DPF_METALLB_POOL
         envsubst '${NICO_DPF_METALLB_POOL} ${NICO_DPF_DPU_CLUSTER_VIP}' \

@@ -1,0 +1,24 @@
+# HBN's shared host-facing network.
+#
+# The doca-hbn chart attaches its p0_if/p1_if data-plane interfaces to the
+# `mybrhbn` network, but nothing else in the NICo+OpenShift flow creates it:
+# NICo's SDK deliberately renders NADs only for the services whose networking
+# it owns (mybrsfc-dhcp, mybrsfc-fmds — "HBN's shared network is external",
+# crates/dpf/src/sdk.rs), and DPF's multus component, which would otherwise
+# ship a mybrhbn NAD, is disabled on OpenShift because the platform provides
+# its own multus. Without this CR the doca-hbn pods fail sandbox creation
+# with `network-attachment-definition "mybrhbn" not found`.
+#
+# DPF renders this CR into the hosted (DPU) cluster as a multus
+# NetworkAttachmentDefinition once the DPUCluster exists. Applying it before
+# the CRD exists is safe to retry after the DPF operator chart is installed.
+apiVersion: svc.dpu.nvidia.com/v1alpha1
+kind: DPUServiceNAD
+metadata:
+  name: mybrhbn
+  namespace: dpf-operator-system
+spec:
+  resourceType: sf
+  ipam: false
+  bridge: "br-hbn"
+  serviceMTU: "${NICO_DPF_SERVICE_MTU}"

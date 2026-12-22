@@ -2,8 +2,8 @@
 # operators/dpf/dpfoperatorconfig.yaml.tmpl — DPFOperatorConfig for NICo
 #
 # Rendered by setup.sh with:
-#   envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT}'
-# Only the two whitelisted variables are substituted.
+#   envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_BFB_REGISTRY_LB}'
+# Only the three whitelisted variables are substituted.
 #
 # NICo-specific choices (docs/manuals/dpf.md §3.2):
 #   - dpuDetector disabled: NICo feeds DPUs in explicitly, no auto-discovery.
@@ -33,8 +33,23 @@ spec:
     installInterface:
       installViaRedfish:
         skipDPUNodeDiscovery: true
+    # Explicit BFB-registry address. Without it, the provisioning controller
+    # derives the registry URL from spec.overrides.kubernetesAPIServerVIP and
+    # validates that field as an IP ("must be a non-empty IP" — stock v30.0.0
+    # exits at startup). Setting loadBalancerAddress decouples the two: the VIP
+    # stays the DNS name the zero-trust dpu-agent TLS bootstrap needs, and the
+    # BFB registry keeps a concrete address the DPU BMC can fetch from.
+    # Default: https://<first management node IP> (the value the Redfish
+    # install path already uses on a single-node management cluster).
+    registry:
+      loadBalancerAddress: "${NICO_DPF_BFB_REGISTRY_LB}"
   overrides:
-    # Host-cluster API server VIP/port that DPUs must be able to reach.
+    # Host-cluster API server address that DPUs must be able to reach. Must be
+    # the DNS name (api.<cluster>.<base_domain>), NOT a bare IP: this value is
+    # baked into the dpu-agent bootstrap kubeconfig, and OpenShift
+    # kube-apiserver serving certs carry no IP SAN for the VIP — a bare IP
+    # makes the zero-trust TLS bootstrap fail at handshake
+    # (x509: certificate is valid for ..., not <ip>).
     kubernetesAPIServerVIP: "${NICO_DPF_K8S_API_VIP}"
     # Must render as an integer — do not quote.
     kubernetesAPIServerPort: ${NICO_DPF_K8S_API_PORT}
